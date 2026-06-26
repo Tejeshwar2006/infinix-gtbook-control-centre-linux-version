@@ -1,4 +1,30 @@
-# gtctl — Infinix GT Book GL613 Linux Control Center
+# GTCTL - Infinix GT Book Linux Control Center
+
+> **A Linux control center for the Infinix GT Book GL613**
+
+
+When I switched from **Windows to Arch Linux**, I expected a few driver quirks—but I didn't expect to lose control over my laptop's hardware.
+
+There was **no Linux equivalent** of the Infinix Control Center.
+
+That meant:
+
+* ❌ No fan control
+* ❌ No performance modes
+* ❌ No RGB keyboard customization
+* ❌ No chassis lighting controls
+
+I searched GitHub, forums, Reddit, and Linux communities hoping someone had already solved it.
+
+No luck.
+
+So I decided to build it myself.
+
+What started as a weekend project quickly turned into a deep dive into **embedded systems, ACPI, USB HID communication, and reverse engineering**. I spent countless hours dumping EC memory, decoding undocumented ACPI methods, sniffing USB packets, and mapping hardware registers until I finally understood how the laptop communicated with its hardware.
+
+The result is **GTCTL**—an open-source Linux Control Center that brings back the features missing after leaving Windows.
+
+---
 
 A hardware control center for the Infinix GT Book GL613 on Linux: fan and
 performance-mode control, keyboard + backstrip RGB, with a Textual TUI and a
