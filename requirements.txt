@@ -1,0 +1,11 @@
+# Core
+textual>=0.85
+psutil>=5.9
+
+# Hardware access (optional at import time - the app degrades to the
+# simulated backend if these aren't installed, see app/hardware/capabilities.py)
+pyusb>=1.2
+
+# Dev / test
+pytest>=8.0
+pyflakes>=3.0

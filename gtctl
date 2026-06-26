@@ -1,0 +1,1064 @@
+#!/usr/bin/env python3
+"""Infinix GT Book GL613 hardware control — combined CLI.
+
+Single self-contained script merging hardware logic, capability
+detection, simulation fallback, and a subcommand-based interface.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import fcntl
+import glob
+import logging
+import os
+import re
+import shutil
+import struct
+import sys
+import termios
+import threading
+import time
+from dataclasses import dataclass
+from functools import wraps
+from pathlib import Path
+from typing import Any, Callable, TypeVar
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+# ── constants ──────────────────────────────────────────────────────────────
+
+EC_IO = "/sys/kernel/debug/ec/ec0/io"
+HIDRAW_VENDOR = "/dev/hidraw1"
+USB_VID = 0x340E
+USB_PID = 0x8002
+USB_IFACE = 1
+USB_EP_OUT = 0x02
+
+ACPI_CALL_PATH = "/proc/acpi/call"
+WMBA_MAGIC = 0x4C445942
+DEFAULT_WMBA_METHODS = (
+    r"\_SB_.AMW0.WMBA",
+    r"\_SB.AMW0.WMBA",
+    r"\AMW0.WMBA",
+)
+WMBA_PORT = 0x300
+
+EC_ADDR_SYSTEM_MODE = 0x40
+EC_ADDR_FAN_FULL = 0x41
+EC_ADDR_FAN_CPU_MAX = 0x06
+EC_ADDR_FAN_GPU_MAX = 0x07
+EC_ADDR_FAN_CPU = 0x08
+EC_ADDR_FAN_GPU = 0x09
+EC_ADDR_FAN_CPU_PWM = 0x4C
+EC_ADDR_FAN_GPU_PWM = 0x4D
+EC_ADDR_LIGHT = 0x5E
+
+MODES = {
+    "quiet": 0, "office": 0,
+    "balanced": 1, "performance": 1,
+    "gaming": 2, "game": 2,
+}
+MODE_NAMES = {0: "quiet/office", 1: "balanced/performance", 2: "gaming"}
+FAN_USB_PARAMS = {
+    "quiet": 0, "office": 0,
+    "balanced": 1, "performance": 1,
+    "gaming": 2, "game": 2,
+    "full": 3, "off": 4,
+}
+
+EC_MAP = {
+    0x56: ("CPUT", "CPU temperature (C)"),
+    0x57: ("CP2T", "CPU package temp 2 (C)"),
+    0x58: ("GPUT", "GPU temperature (C)"),
+    0x5D: ("VOLT", "Voltage"),
+    0x5E: ("PCHT", "PCH temperature (C)"),
+    0x5F: ("TMMD", "Thermal mode"),
+    0xA8: ("PSTA", "Power state"),
+    0xA9: ("ECN0", "EC notification"),
+    0xAA: ("SCPS", "System CPU perf state"),
+    0xAB: ("PWMV", "Fan PWM value"),
+    0xD0: ("BTPC", "Battery temp (16-bit)"),
+    0xE1: ("ECE1", "EC event 1"),
+    0xE5: ("ECE2", "EC event 2"),
+    0xE9: ("DGPS", "DGPU power state"),
+    0xEB: ("ACTP", "AC thermal policy"),
+    0xEC: ("CORP", "Core P-state"),
+}
+
+KEYBOARD_EFFECTS = {
+    "static": 0x11,
+    "breathing": 0x12,
+    "wave": 0x13,
+    "spectrum": 0x14,
+    "marquee": 0x15,
+    "neon": 0x16,
+    "raindrop": 0x17,
+    "reactive": 0x18,
+}
+
+BACKLIGHT_COMMAND = {
+    "off": 0, "always": 1, "breath": 2, "rythm": 3, "rhythm": 3,
+    "jump": 4, "round": 5, "cover": 6, "slice": 7, "balance": 8, "game": 9,
+}
+
+# ── lock / error ──────────────────────────────────────────────────────────
+
+HW_LOCK = threading.RLock()
+
+
+class HardwareError(RuntimeError):
+    pass
+
+
+def with_hw_lock(fn: F) -> F:
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        with HW_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper  # type: ignore
+
+
+# ── capability detection ──────────────────────────────────────────────────
+
+@dataclass
+class Capabilities:
+    ec_debugfs: bool = False
+    acpi_call: bool = False
+    usb_device: bool = False
+    hidraw: bool = False
+    serial_backstrip: bool = False
+    lm_sensors: bool = False
+    upower: bool = False
+    power_profiles_daemon: bool = False
+    brightnessctl: bool = False
+    supergfxctl: bool = False
+    nvidia_smi: bool = False
+
+    @property
+    def any_fan_control(self) -> bool:
+        return self.acpi_call or self.usb_device
+
+    @property
+    def any_rgb_control(self) -> bool:
+        return self.usb_device or self.hidraw or self.serial_backstrip
+
+    @property
+    def fully_simulated(self) -> bool:
+        return not (self.ec_debugfs or self.acpi_call or self.usb_device or self.hidraw)
+
+
+_cached_caps: Capabilities | None = None
+_force_simulated = False
+
+
+def force_simulated_mode(enabled: bool) -> None:
+    global _force_simulated, _cached_caps
+    _force_simulated = enabled
+    _cached_caps = None
+
+
+def detect(force: bool = False) -> Capabilities:
+    global _cached_caps
+    if _force_simulated:
+        return Capabilities()
+    if _cached_caps is not None and not force:
+        return _cached_caps
+
+    def _path_rw(p: str) -> bool:
+        return os.path.exists(p) and os.access(p, os.R_OK | os.W_OK)
+
+    def _usb_present() -> bool:
+        try:
+            import usb.core
+        except ImportError:
+            return False
+        try:
+            return usb.core.find(idVendor=USB_VID, idProduct=USB_PID) is not None
+        except Exception:
+            return False
+
+    def _hidraw_present() -> bool:
+        return os.path.exists(HIDRAW_VENDOR) and os.access(HIDRAW_VENDOR, os.R_OK | os.W_OK)
+
+    def _serial_backstrip_present() -> bool:
+        for tty_path in glob.glob("/sys/class/tty/ttyS*"):
+            uid_path = os.path.join(tty_path, "device", "firmware_node", "uid")
+            try:
+                uid = Path(uid_path).read_text(errors="ignore").strip()
+            except OSError:
+                continue
+            if uid.lower() == "serialiouart1":
+                return True
+        return False
+
+    def _binary_present(name: str) -> bool:
+        return shutil.which(name) is not None
+
+    caps = Capabilities(
+        ec_debugfs=_path_rw(EC_IO),
+        acpi_call=_path_rw(ACPI_CALL_PATH),
+        usb_device=_usb_present(),
+        hidraw=_hidraw_present(),
+        serial_backstrip=_serial_backstrip_present(),
+        lm_sensors=_binary_present("sensors"),
+        upower=_binary_present("upower"),
+        power_profiles_daemon=_binary_present("powerprofilesctl"),
+        brightnessctl=_binary_present("brightnessctl"),
+        supergfxctl=_binary_present("supergfxctl"),
+        nvidia_smi=_binary_present("nvidia-smi"),
+    )
+    _cached_caps = caps
+    return caps
+
+
+# ── simulated state ──────────────────────────────────────────────────────
+
+class SimulatedState:
+    def __init__(self) -> None:
+        self.mode = 1
+        self.fan_full = False
+        self.cpu_fan_pct = 50
+        self.gpu_fan_pct = 50
+        self.cpu_temp_val = 55
+        self.gpu_temp_val = 50
+        self.pch_temp_val = 45
+
+    def cpu_temp(self) -> int:
+        self.cpu_temp_val += int((hash(str(time.time())) % 3) - 1)
+        self.cpu_temp_val = max(30, min(100, self.cpu_temp_val))
+        return self.cpu_temp_val
+
+    def gpu_temp(self) -> int:
+        return self.gpu_temp_val + int((hash(str(time.time() + 1)) % 3) - 1)
+
+    def pch_temp(self) -> int:
+        return self.pch_temp_val + int((hash(str(time.time() + 2)) % 3) - 1)
+
+    def fan_pwm(self) -> int:
+        return int(self.cpu_fan_pct * 2.55)
+
+
+_sim_state = SimulatedState()
+
+
+# ── EC debugfs access ────────────────────────────────────────────────────
+
+def ensure_ec_debugfs() -> None:
+    if not os.path.exists(EC_IO):
+        raise HardwareError("EC debugfs not available. Run: sudo modprobe ec_sys write_support=1")
+    if not os.access(EC_IO, os.R_OK):
+        raise HardwareError(f"{EC_IO} not readable; check permissions/group membership")
+
+
+@with_hw_lock
+def ec_read(offset: int, length: int = 1) -> list[int]:
+    try:
+        with open(EC_IO, "rb") as f:
+            f.seek(offset)
+            return list(f.read(length))
+    except OSError as exc:
+        raise HardwareError(f"EC read failed at 0x{offset:02X}: {exc}") from exc
+
+
+def ec_read_int(offset: int, length: int = 1) -> int:
+    data = ec_read(offset, length)
+    return int.from_bytes(bytes(data), "little")
+
+
+def get_temps() -> tuple[int, int]:
+    ensure_ec_debugfs()
+    return ec_read_int(0x56), ec_read_int(0x58)
+
+
+def get_status() -> dict[str, int]:
+    ensure_ec_debugfs()
+    status: dict[str, int] = {}
+    for offset, (name, _desc) in EC_MAP.items():
+        length = 2 if name == "BTPC" else 1
+        status[name] = ec_read_int(offset, length)
+    return status
+
+
+def dump_raw(length: int = 256) -> bytes:
+    ensure_ec_debugfs()
+    with open(EC_IO, "rb") as f:
+        return f.read(length)
+
+
+# ── ACPI / WMBA ──────────────────────────────────────────────────────────
+
+def mode_label(value: int) -> str:
+    return MODE_NAMES.get(value, f"unknown(0x{value:02x})")
+
+
+def parse_acpi_int(reply: str) -> int:
+    if not reply:
+        raise HardwareError("empty ACPI reply")
+    if "Error" in reply or "AE_" in reply:
+        raise HardwareError(reply.strip())
+    m = re.search(r"0x([0-9a-fA-F]+)", reply)
+    if m:
+        return int(m.group(1), 16)
+    m = re.search(r"\b(\d+)\b", reply)
+    if m:
+        return int(m.group(1), 10)
+    raise HardwareError(f"unparsed ACPI reply: {reply}")
+
+
+def buf_literal(data: bytes) -> str:
+    return ",".join(f"0x{b:02X}" for b in data)
+
+
+def ensure_acpi_access() -> None:
+    if not os.path.exists(ACPI_CALL_PATH):
+        raise HardwareError("missing /proc/acpi/call; install/load the acpi_call kernel module")
+    if not os.access(ACPI_CALL_PATH, os.R_OK | os.W_OK):
+        raise HardwareError(
+            "/proc/acpi/call not writable; run as root or: sudo chmod 666 /proc/acpi/call"
+        )
+
+
+@dataclass
+class Wmba:
+    method_path: str
+    port: int
+
+    @with_hw_lock
+    def _call_raw(self, expr: str) -> str:
+        try:
+            with open(ACPI_CALL_PATH, "w", encoding="ascii") as f:
+                f.write(expr)
+            with open(ACPI_CALL_PATH, "r", encoding="ascii") as f:
+                return f.read().strip()
+        except OSError as exc:
+            raise HardwareError(f"ACPI call failed: {exc}") from exc
+
+    def call(self, method_id: int, payload: bytes) -> int:
+        expr = f"{self.method_path} 0 {method_id} {{{buf_literal(payload)}}}"
+        return parse_acpi_int(self._call_raw(expr))
+
+    def probe(self) -> None:
+        payload = struct.pack("<II", WMBA_MAGIC, 0x01) + (b"\x00" * 16)
+        ret = self.call(1, payload)
+        if ret < 0:
+            raise HardwareError(f"WMBA probe failed: {ret}")
+
+    def memio(self, rw: int, index: int, value: int = 0) -> int:
+        payload = struct.pack(
+            "<IQBBBBQ",
+            WMBA_MAGIC,
+            self.port & 0xFFFFFFFFFFFFFFFF,
+            1,
+            rw & 0xFF,
+            8,
+            index & 0xFF,
+            value & 0xFFFFFFFFFFFFFFFF,
+        )
+        return self.call(2, payload)
+
+    def io_write(self, index: int, value: int) -> None:
+        self.memio(rw=1, index=index, value=value)
+
+    def io_read(self, index: int) -> int:
+        return self.memio(rw=0, index=index, value=0) & 0xFF
+
+    def ec_read(self, addr: int) -> int:
+        self.io_write(0x94, 0x00)
+        self.io_write(0x92, 0x01)
+        self.io_write(0x90, 0x00)
+        self.io_write(0x91, addr & 0xFF)
+        self.io_write(0x93, 0xA0)
+        return self.io_read(0xA0)
+
+    def ec_write(self, addr: int, value: int) -> None:
+        self.io_write(0x94, 0x00)
+        self.io_write(0x91, 0x00)
+        self.io_write(0x92, 0x00)
+        self.io_write(0x92, 0x01)
+        self.io_write(0x90, 0x00)
+        self.io_write(0x91, addr & 0xFF)
+        self.io_write(0xA0, value & 0xFF)
+        self.io_write(0x93, 0xA1)
+
+
+_wmba_cache: Wmba | None = None
+
+
+def find_wmba(path_arg: str | None = None, port: int = WMBA_PORT, force: bool = False) -> Wmba:
+    global _wmba_cache
+    if _wmba_cache is not None and not force and path_arg is None:
+        return _wmba_cache
+    ensure_acpi_access()
+    candidates = (path_arg,) if path_arg else DEFAULT_WMBA_METHODS
+    errors = []
+    for path in candidates:
+        wmba = Wmba(method_path=path, port=port)
+        try:
+            wmba.probe()
+            if path_arg is None:
+                _wmba_cache = wmba
+            return wmba
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+    raise HardwareError(
+        "no working WMBA method (tried: " + "; ".join(errors) + "); "
+        "try: sudo chmod 666 /proc/acpi/call"
+    )
+
+
+@with_hw_lock
+def wmi_query(bu01: int) -> int:
+    ensure_acpi_access()
+    payload = struct.pack("<II", WMBA_MAGIC, bu01) + (b"\x00" * 16)
+    expr = f"{DEFAULT_WMBA_METHODS[0]} 0 1 {{{buf_literal(payload)}}}"
+    with open(ACPI_CALL_PATH, "w", encoding="ascii") as f:
+        f.write(expr)
+    with open(ACPI_CALL_PATH, "r", encoding="ascii") as f:
+        return parse_acpi_int(f.read().strip())
+
+
+def full_fan_thresholds(system_mode: int) -> tuple[int, int]:
+    if system_mode == 0:
+        return 73, 96
+    if system_mode == 1:
+        return 104, 140
+    return 144, 183
+
+
+def read_fan_state() -> dict:
+    wmba = find_wmba()
+    return {
+        "mode": wmba.ec_read(EC_ADDR_SYSTEM_MODE) & 0xFF,
+        "fan_full": wmba.ec_read(EC_ADDR_FAN_FULL) & 0xFF,
+        "cpu_fan": wmba.ec_read(EC_ADDR_FAN_CPU) & 0xFF,
+        "gpu_fan": wmba.ec_read(EC_ADDR_FAN_GPU) & 0xFF,
+        "cpu_fan_max": wmba.ec_read(EC_ADDR_FAN_CPU_MAX) & 0xFF,
+        "gpu_fan_max": wmba.ec_read(EC_ADDR_FAN_GPU_MAX) & 0xFF,
+    }
+
+
+def set_system_mode(mode: str) -> tuple[int, int]:
+    if mode not in MODES:
+        raise HardwareError(f"unknown mode: {mode!r}")
+    wmba = find_wmba()
+    before = wmba.ec_read(EC_ADDR_SYSTEM_MODE) & 0xFF
+    wmba.ec_write(EC_ADDR_SYSTEM_MODE, MODES[mode])
+    after = wmba.ec_read(EC_ADDR_SYSTEM_MODE) & 0xFF
+    return before, after
+
+
+def set_full_fan(enabled: bool) -> tuple[int, int]:
+    wmba = find_wmba()
+    before = wmba.ec_read(EC_ADDR_FAN_FULL) & 0xFF
+    if enabled:
+        system_mode = wmba.ec_read(EC_ADDR_SYSTEM_MODE) & 0xFF
+        cpu, gpu = full_fan_thresholds(system_mode)
+        wmba.ec_write(EC_ADDR_FAN_FULL, 1)
+        wmba.ec_write(EC_ADDR_FAN_CPU_PWM, cpu)
+        wmba.ec_write(EC_ADDR_FAN_GPU_PWM, gpu)
+    else:
+        wmba.ec_write(EC_ADDR_FAN_FULL, 0)
+    after = wmba.ec_read(EC_ADDR_FAN_FULL) & 0xFF
+    return before, after
+
+
+def set_custom_fan(cpu_pwm: int, gpu_pwm: int) -> None:
+    wmba = find_wmba()
+    wmba.ec_write(EC_ADDR_FAN_FULL, 1)
+    wmba.ec_write(EC_ADDR_FAN_CPU_PWM, cpu_pwm & 0xFF)
+    wmba.ec_write(EC_ADDR_FAN_GPU_PWM, gpu_pwm & 0xFF)
+
+
+# ── USB HID fan ──────────────────────────────────────────────────────────
+
+def byd_cmd_byte(command: int, params: int) -> int:
+    return ((command & 0x0F) << 4) | (params & 0x0F)
+
+
+def build_fan_packet(mode: str) -> bytes:
+    packet = bytearray(64)
+    packet[0] = 0x06
+    packet[1] = byd_cmd_byte(4, FAN_USB_PARAMS[mode])
+    packet[63] = sum(packet[1:63]) & 0xFF
+    return bytes(packet)
+
+
+def usb_device():
+    try:
+        import usb.core
+        import usb.util
+    except Exception as exc:
+        raise RuntimeError(f"pyusb required: {exc}")
+    dev = usb.core.find(idVendor=USB_VID, idProduct=USB_PID)
+    if dev is None:
+        raise RuntimeError(f"USB device not found: {USB_VID:04x}:{USB_PID:04x}")
+    try:
+        dev.set_configuration()
+    except usb.core.USBError as exc:
+        errno = getattr(exc, "errno", None)
+        if errno == 13:
+            raise HardwareError("USB access denied (need root or udev rule)")
+        if errno != 16:
+            raise
+    return dev, usb.util
+
+
+def write_usb(packet: bytes, timeout: int = 3000) -> int:
+    import usb.core
+    import usb.util
+
+    dev, usb_util = usb_device()
+    detached = False
+    try:
+        if dev.is_kernel_driver_active(USB_IFACE):
+            dev.detach_kernel_driver(USB_IFACE)
+            detached = True
+    except Exception:
+        pass
+    try:
+        usb_util.claim_interface(dev, USB_IFACE)
+        written = dev.write(USB_EP_OUT, packet, timeout=timeout)
+        time.sleep(0.05)
+        return int(written)
+    finally:
+        try:
+            usb_util.release_interface(dev, USB_IFACE)
+        except Exception:
+            pass
+        if detached:
+            try:
+                dev.attach_kernel_driver(USB_IFACE)
+            except Exception:
+                pass
+
+
+def send_usb_fan(mode: str) -> int:
+    return write_usb(build_fan_packet(mode))
+
+
+# ── BYD N16 HID Keyboard ─────────────────────────────────────────────────
+
+class BYDKeyboard:
+    REPORT_ID = 6
+    REPORT_SIZE = 63
+
+    def __init__(self, path: str = HIDRAW_VENDOR):
+        self.path = path
+        self.fd: int | None = None
+
+    def open(self):
+        self.fd = os.open(self.path, os.O_RDWR)
+        return self
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def send(self, data):
+        if isinstance(data, list):
+            data = bytes(data)
+        packet = bytes([self.REPORT_ID]) + data
+        if self.fd is not None:
+            os.write(self.fd, packet)
+
+    def recv(self, timeout=None):
+        if self.fd is not None:
+            data = os.read(self.fd, self.REPORT_SIZE + 1)
+            if data and data[0] == self.REPORT_ID:
+                return data[1:]
+            return data
+        return None
+
+    def probe(self):
+        try:
+            self.open()
+            buf = array.array('B', [self.REPORT_ID] + [0] * self.REPORT_SIZE)
+            ret = fcntl.ioctl(self.fd, 0xC0094806, buf)
+            if ret >= 0:
+                return list(buf)
+            return None
+        except Exception as e:
+            return None
+        finally:
+            self.close()
+
+
+# ── Keyboard RGB (USB) ───────────────────────────────────────────────────
+
+def build_keyboard_packet(r: int, g: int, b: int, brightness: int, effect: str = "static") -> bytes:
+    effect_byte = KEYBOARD_EFFECTS.get(effect, 0x11)
+    payload = bytes([0x00, effect_byte, 0x00, 0x00, 0x00, 0x00, 0x00,
+                     r & 0xFF, g & 0xFF, b & 0xFF, brightness & 0xFF])
+    return payload + bytes([sum(payload) & 0xFF])
+
+
+def send_keyboard(r: int, g: int, b: int, brightness: int, effect: str = "static") -> int:
+    return write_usb(build_keyboard_packet(r, g, b, brightness, effect))
+
+
+# ── Backstrip (serial) ───────────────────────────────────────────────────
+
+def hsv_to_rgb(h: int, s: int, v: int) -> tuple[int, int, int]:
+    h = h % 360
+    s = max(0, min(100, s)) / 100.0
+    v = max(0, min(100, v)) / 100.0
+    c = v * s
+    x = c * (1 - abs((h / 60) % 2 - 1))
+    m = v - c
+    if h < 60:
+        r, g, b = c, x, 0
+    elif h < 120:
+        r, g, b = x, c, 0
+    elif h < 180:
+        r, g, b = 0, c, x
+    elif h < 240:
+        r, g, b = 0, x, c
+    elif h < 300:
+        r, g, b = x, 0, c
+    else:
+        r, g, b = c, 0, x
+    return int((r + m) * 255), int((g + m) * 255), int((b + m) * 255)
+
+
+def parse_audio_bytes(spec: str) -> tuple[int, int, int, int]:
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    if len(parts) != 4:
+        raise ValueError("audio must be 4 comma-separated bytes")
+    return tuple(int(p, 0) & 0xFF for p in parts)
+
+
+def build_backstrip_packet(command: int, r: int, g: int, b: int,
+                           speed: int, level_raw: int, audio4: tuple[int, int, int, int]) -> bytes:
+    packet = bytearray(17)
+    packet[0] = 0x34
+    packet[1] = 0x0E
+    packet[2] = command & 0xFF
+    packet[3] = r & 0xFF
+    packet[5] = g & 0xFF
+    packet[7] = b & 0xFF
+    packet[9] = speed & 0xFF
+    packet[10] = level_raw & 0xFF
+    if command in (3, 4, 5, 6):
+        packet[12], packet[13], packet[14], packet[15] = audio4
+    return bytes(packet)
+
+
+def detect_serialiouart1_tty() -> str | None:
+    for tty_path in sorted(glob.glob("/sys/class/tty/ttyS*")):
+        uid_path = os.path.join(tty_path, "device", "firmware_node", "uid")
+        try:
+            uid = Path(uid_path).read_text(encoding="ascii", errors="ignore").strip()
+        except OSError:
+            continue
+        if uid.lower() == "serialiouart1":
+            return "/dev/" + os.path.basename(tty_path)
+    return None
+
+
+def write_serial_packet(tty_dev: str, packet: bytes) -> None:
+    fd = os.open(tty_dev, os.O_RDWR | os.O_NOCTTY | os.O_SYNC)
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[3] = 0
+        attrs[2] &= ~(termios.PARENB | termios.CSTOPB | termios.CSIZE | getattr(termios, "CRTSCTS", 0))
+        attrs[2] |= termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[4] = termios.B115200
+        attrs[5] = termios.B115200
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 5
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        os.write(fd, packet)
+        termios.tcdrain(fd)
+    finally:
+        os.close(fd)
+
+
+def set_backstrip(on: bool, r: int, g: int, b: int, mode: str = "always",
+                  speed: int = 1, brightness_percent: int = 100,
+                  raw_level: int | None = None, audio: str = "0,1,2,3",
+                  tty_override: str | None = None) -> None:
+    wmba = find_wmba()
+    wmba.ec_write(EC_ADDR_LIGHT, 0 if on else 0x02)
+    tty_dev = tty_override or detect_serialiouart1_tty()
+    if not tty_dev:
+        raise RuntimeError("could not auto-detect SerialIoUart1 tty; pass --tty /dev/ttyS4")
+    if raw_level is None:
+        level = int(max(0, min(100, brightness_percent)) * 0.44) & 0xFF
+    else:
+        level = int(raw_level) & 0xFF
+    command = BACKLIGHT_COMMAND["off"] if not on else BACKLIGHT_COMMAND.get(mode, 1)
+    packet = build_backstrip_packet(command, r, g, b, int(speed) & 0xFF,
+                                    level, parse_audio_bytes(audio))
+    write_serial_packet(tty_dev, packet)
+
+
+# ── facade / fallback ───────────────────────────────────────────────────
+
+log = logging.getLogger("gtctl")
+
+
+def read_telemetry() -> dict:
+    caps = detect()
+    if caps.ec_debugfs:
+        try:
+            status = get_status()
+            return {
+                "simulated": False,
+                "cpu_temp": status["CPUT"],
+                "gpu_temp": status["GPUT"],
+                "pch_temp": status["PCHT"],
+                "pwm": status["PWMV"],
+                "scps": status["SCPS"],
+                "psta": status["PSTA"],
+                "dgpu": status["DGPS"],
+            }
+        except HardwareError as exc:
+            log.warning("EC telemetry failed, falling back: %s", exc)
+    return {
+        "simulated": True,
+        "cpu_temp": _sim_state.cpu_temp(),
+        "gpu_temp": _sim_state.gpu_temp(),
+        "pch_temp": _sim_state.pch_temp(),
+        "pwm": _sim_state.fan_pwm(),
+        "scps": _sim_state.mode,
+        "psta": 0,
+        "dgpu": 1,
+    }
+
+
+def set_mode(mode: str) -> dict:
+    caps = detect()
+    if caps.acpi_call:
+        try:
+            before, after = set_system_mode(mode)
+            try:
+                if caps.usb_device:
+                    send_usb_fan(mode)
+            except HardwareError as exc:
+                log.debug("USB fan notify failed (non-fatal): %s", exc)
+            return {"simulated": False, "before": before, "after": after}
+        except HardwareError as exc:
+            log.warning("set_mode via WMBA failed, simulating: %s", exc)
+    before = _sim_state.mode
+    _sim_state.mode = MODES.get(mode, _sim_state.mode)
+    return {"simulated": True, "before": before, "after": _sim_state.mode}
+
+
+def set_full_fan_facade(enabled: bool) -> dict:
+    caps = detect()
+    if caps.acpi_call:
+        try:
+            before, after = set_full_fan(enabled)
+            try:
+                if caps.usb_device:
+                    send_usb_fan("full" if enabled else "off")
+            except HardwareError as exc:
+                log.debug("USB fan notify failed (non-fatal): %s", exc)
+            return {"simulated": False, "before": before, "after": after}
+        except HardwareError as exc:
+            log.warning("set_full_fan via WMBA failed, simulating: %s", exc)
+    before = int(_sim_state.fan_full)
+    _sim_state.fan_full = enabled
+    if enabled:
+        _sim_state.cpu_fan_pct, _sim_state.gpu_fan_pct = 100, 100
+    return {"simulated": True, "before": before, "after": int(enabled)}
+
+
+def set_custom_fan_facade(cpu_pct: int, gpu_pct: int) -> dict:
+    cpu_pct = max(0, min(100, cpu_pct))
+    gpu_pct = max(0, min(100, gpu_pct))
+    caps = detect()
+    if caps.acpi_call:
+        try:
+            set_custom_fan(int(cpu_pct * 2.55), int(gpu_pct * 2.55))
+            return {"simulated": False, "cpu_pct": cpu_pct, "gpu_pct": gpu_pct}
+        except HardwareError as exc:
+            log.warning("set_custom_fan failed, simulating: %s", exc)
+    _sim_state.fan_full = True
+    _sim_state.cpu_fan_pct, _sim_state.gpu_fan_pct = cpu_pct, gpu_pct
+    return {"simulated": True, "cpu_pct": cpu_pct, "gpu_pct": gpu_pct}
+
+
+def ec_dump_facade(length: int = 256) -> bytes | None:
+    caps = detect()
+    if not caps.ec_debugfs:
+        return None
+    try:
+        return dump_raw(length)
+    except HardwareError:
+        return None
+
+
+def hid_probe_facade() -> dict:
+    caps = detect()
+    if not caps.hidraw:
+        return {"available": False, "response": None}
+    kb = BYDKeyboard()
+    result = kb.probe()
+    return {"available": True, "response": bytes(result[:16]).hex() if result else None}
+
+
+# ── log setup ────────────────────────────────────────────────────────────
+
+def setup_logging(debug: bool) -> None:
+    level = logging.DEBUG if debug else logging.WARNING
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+
+# ── CLI commands ─────────────────────────────────────────────────────────
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    data = read_telemetry()
+    tag = " (simulated)" if data["simulated"] else ""
+    caps = detect()
+    if caps.ec_debugfs:
+        print("=== Infinix GT Book GL613 - Status ===")
+        print(f"  CPU temp:   {data['cpu_temp']}C")
+        print(f"  GPU temp:   {data['gpu_temp']}C")
+        print(f"  PCH temp:   {data['pch_temp']}C")
+        print(f"  SCPS:       {data['scps']}  (sys perf state)")
+        print(f"  PWMV:       {data['pwm']}  (fan PWM)")
+        print(f"  PSTA:       0x{data['psta']:02x}  (power state)")
+        print(f"  DGPS:       {data['dgpu']}  (dGPU power)")
+    else:
+        print(f"CPU: {data['cpu_temp']}C   GPU: {data['gpu_temp']}C{tag}")
+    if caps.acpi_call:
+        try:
+            fan = read_fan_state()
+            print(f"  system mode: {mode_label(fan['mode'])} (0x{fan['mode']:02X})")
+            print(f"  fan full:    {'yes' if fan['fan_full'] else 'no'}")
+            print(f"  CPU fan:     {fan['cpu_fan']}/{fan['cpu_fan_max']}")
+            print(f"  GPU fan:     {fan['gpu_fan']}/{fan['gpu_fan_max']}")
+        except HardwareError as e:
+            print(f"  (WMBA unavailable: {e})")
+    return 0
+
+
+def cmd_temps(_args: argparse.Namespace) -> int:
+    data = read_telemetry()
+    tag = " (simulated)" if data["simulated"] else ""
+    print(f"CPU: {data['cpu_temp']}C   GPU: {data['gpu_temp']}C   PCH: {data['pch_temp']}C{tag}")
+    return 0
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    try:
+        while True:
+            data = read_telemetry()
+            tag = " [SIM]" if data["simulated"] else ""
+            print(f"\rCPU {data['cpu_temp']:3d}C  GPU {data['gpu_temp']:3d}C  "
+                  f"PWM {data['pwm']:3d}{tag}   ", end="", flush=True)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    result = set_mode(args.mode)
+    tag = " (simulated)" if result["simulated"] else ""
+    print(f"mode: {mode_label(result['before'])} -> {mode_label(result['after'])}{tag}")
+    return 0
+
+
+def cmd_fan(args: argparse.Namespace) -> int:
+    if args.action == "full":
+        result = set_full_fan_facade(True)
+    elif args.action in ("off", "auto"):
+        result = set_full_fan_facade(False)
+    else:
+        result = set_mode(args.action)
+    tag = " (simulated)" if result["simulated"] else ""
+    print(f"fan: {result.get('before')} -> {result.get('after')}{tag}")
+    return 0
+
+
+def cmd_fan_speed(args: argparse.Namespace) -> int:
+    gpu = args.gpu_pct if args.gpu_pct is not None else args.cpu_pct
+    result = set_custom_fan_facade(args.cpu_pct, gpu)
+    tag = " (simulated)" if result["simulated"] else ""
+    print(f"fan-speed: CPU={result['cpu_pct']}% GPU={result['gpu_pct']}%{tag}")
+    return 0
+
+
+def cmd_usb_fan(args: argparse.Namespace) -> int:
+    try:
+        n = send_usb_fan(args.mode)
+        print(f"sent {n} bytes")
+    except HardwareError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_wmi(args: argparse.Namespace) -> int:
+    try:
+        value = wmi_query(args.bu01)
+        print(f"WMI query(0x{args.bu01:02X}) = 0x{value:X} ({value})")
+    except HardwareError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_ec_dump(args: argparse.Namespace) -> int:
+    data = ec_dump_facade(args.length)
+    if data is None:
+        print("EC debugfs not available.", file=sys.stderr)
+        return 1
+    for offset in range(0, len(data), 16):
+        chunk = data[offset:offset + 16]
+        hex_part = " ".join(f"{b:02x}" for b in chunk)
+        print(f"{offset:03x}: {hex_part}")
+    return 0
+
+
+def cmd_hid_probe(_args: argparse.Namespace) -> int:
+    result = hid_probe_facade()
+    if not result["available"]:
+        print("hidraw vendor interface not found.", file=sys.stderr)
+        return 1
+    print(f"probe response: {result['response']}")
+    return 0
+
+
+def cmd_caps(_args: argparse.Namespace) -> int:
+    caps = detect()
+    print("Capabilities:")
+    for field in (
+        "ec_debugfs", "acpi_call", "usb_device", "hidraw", "serial_backstrip",
+        "lm_sensors", "upower", "power_profiles_daemon", "brightnessctl", "supergfxctl",
+    ):
+        print(f"  {field:22s} {'yes' if getattr(caps, field) else 'no'}")
+    return 0
+
+
+def cmd_rgb_keyboard(args: argparse.Namespace) -> int:
+    try:
+        n = send_keyboard(args.red, args.green, args.blue, args.brightness, args.effect)
+        print(f"keyboard RGB sent ({n} bytes): rgb({args.red},{args.green},{args.blue}) "
+              f"brightness={args.brightness} effect={args.effect}")
+    except HardwareError:
+        print(f"keyboard RGB (simulated): rgb({args.red},{args.green},{args.blue}) "
+              f"brightness={args.brightness} effect={args.effect}")
+    return 0
+
+
+def cmd_backstrip(args: argparse.Namespace) -> int:
+    try:
+        set_backstrip(
+            on=not args.off,
+            r=args.red,
+            g=args.green,
+            b=args.blue,
+            mode=args.mode,
+            speed=args.speed,
+            brightness_percent=args.brightness,
+            audio=args.audio,
+            tty_override=args.tty,
+        )
+        print(f"backstrip: rgb({args.red},{args.green},{args.blue}) mode={args.mode} "
+              f"speed={args.speed} brightness={args.brightness}%")
+    except (HardwareError, RuntimeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ── parser ───────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gtctl",
+        description="Infinix GT Book GL613 hardware control",
+    )
+    parser.add_argument("--debug", action="store_true", help="verbose logging")
+    parser.add_argument("--simulate", action="store_true",
+                        help="force simulated hardware backend (no root required)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="show EC registers, temps, fan state").set_defaults(func=cmd_status)
+    sub.add_parser("temps", help="show CPU + GPU temperatures").set_defaults(func=cmd_temps)
+
+    p = sub.add_parser("monitor", help="live temperature monitor")
+    p.add_argument("--interval", type=float, default=1.0)
+    p.set_defaults(func=cmd_monitor)
+
+    p = sub.add_parser("mode", help="set system performance mode")
+    p.add_argument("mode", choices=["quiet", "balanced", "gaming"])
+    p.set_defaults(func=cmd_mode)
+
+    p = sub.add_parser("fan", help="fan control: full | off | auto | <mode>")
+    p.add_argument("action", choices=["full", "off", "auto", "quiet", "balanced", "gaming"])
+    p.set_defaults(func=cmd_fan)
+
+    p = sub.add_parser("fan-speed", help="set custom fan PWM by percent")
+    p.add_argument("cpu_pct", type=int)
+    p.add_argument("gpu_pct", type=int, nargs="?", default=None)
+    p.set_defaults(func=cmd_fan_speed)
+
+    p = sub.add_parser("usb-fan", help="send raw USB fan packet")
+    p.add_argument("mode", choices=["quiet", "balanced", "gaming", "full", "off"])
+    p.set_defaults(func=cmd_usb_fan)
+
+    p = sub.add_parser("wmi", help="raw WMI query")
+    p.add_argument("bu01", type=lambda s: int(s, 0))
+    p.set_defaults(func=cmd_wmi)
+
+    p = sub.add_parser("ec-dump", help="full EC RAM hex dump")
+    p.add_argument("--length", type=int, default=256)
+    p.set_defaults(func=cmd_ec_dump)
+
+    sub.add_parser("hid-probe", help="probe BYD HID vendor interface").set_defaults(func=cmd_hid_probe)
+    sub.add_parser("caps", help="show detected hardware capabilities").set_defaults(func=cmd_caps)
+
+    p = sub.add_parser("rgb-keyboard", help="set keyboard RGB")
+    p.add_argument("red", type=int)
+    p.add_argument("green", type=int)
+    p.add_argument("blue", type=int)
+    p.add_argument("--brightness", type=int, default=100)
+    p.add_argument("--effect", choices=list(KEYBOARD_EFFECTS), default="static")
+    p.set_defaults(func=cmd_rgb_keyboard)
+
+    p = sub.add_parser("backstrip", help="set backstrip RGB lighting")
+    p.add_argument("red", type=int)
+    p.add_argument("green", type=int)
+    p.add_argument("blue", type=int)
+    p.add_argument("--off", action="store_true", help="turn backstrip off")
+    p.add_argument("--mode", choices=list(BACKLIGHT_COMMAND), default="always")
+    p.add_argument("--speed", type=int, default=1)
+    p.add_argument("--brightness", type=int, default=100)
+    p.add_argument("--audio", default="0,1,2,3")
+    p.add_argument("--tty", default=None, help="serial TTY device path")
+    p.set_defaults(func=cmd_backstrip)
+
+    return parser
+
+
+# ── entry point ──────────────────────────────────────────────────────────
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    setup_logging(args.debug)
+    if args.simulate:
+        force_simulated_mode(True)
+    try:
+        return args.func(args)
+    except HardwareError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

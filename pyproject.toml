@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gtctl"
+version = "2.0.0"
+description = "Hardware control center for the Infinix GT Book GL613 on Linux (CLI + cyberpunk Textual TUI)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "textual>=0.85",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+usb = ["pyusb>=1.2"]
+dev = ["pytest>=8.0", "pyflakes>=3.0"]
+
+[project.scripts]
+gtctl = "app.cli:main"
+gtctl-tui = "app.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
